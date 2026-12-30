@@ -1,0 +1,96 @@
+# 送中姬 v0.1 iOS — Codemagic 免费构建未签名 IPA（巨魔 TrollStore 安装）
+# iOS 只走 Codemagic（Li 定：GitHub 做安卓、Codemagic 做 iOS）。
+# 用法：把本目录推到 GitHub 仓库 cf-optimizer-7391 下（或仓库根放
+#       songzhongji-ios-v0.1.zip + 本文件），Codemagic 选 workflow songzhongji-ios 触发。
+workflows:
+  songzhongji-ios:
+    name: 送中姬 v0.1 unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        SINGBOX_TAG: "v1.14.11"
+    scripts:
+      - name: Prepare source
+        script: |
+          set -e
+          if [ -f songzhongji-ios-v0.1.zip ]; then
+            unzip -o songzhongji-ios-v0.1.zip
+          fi
+          if [ -d songzhongji-ios/Songzhongji.xcodeproj ]; then
+            cd songzhongji-ios
+          fi
+          test -d Songzhongji.xcodeproj
+          pwd; ls
+          echo "$PWD" > /tmp/szj_root.txt
+      - name: Install Go (if missing)
+        script: |
+          set -e
+          if command -v go >/dev/null 2>&1; then
+            go version
+          else
+            brew install go
+            go version
+          fi
+      - name: Build Libbox.xcframework from official sing-box
+        script: |
+          set -e
+          cd "$(cat /tmp/szj_root.txt)"
+          chmod +x scripts/build-libbox.sh
+          SINGBOX_TAG="$SINGBOX_TAG" bash scripts/build-libbox.sh
+      - name: Check sample sing-box config
+        script: |
+          set -e
+          cd "${TMPDIR:-/tmp}/sing-box-build"
+          go run ./cmd/sing-box check -c "$(cat /tmp/szj_root.txt)/scripts/sample-config.json"
+          echo "sample config OK"
+      - name: Build .app (unsigned)
+        script: |
+          set -e
+          cd "$(cat /tmp/szj_root.txt)"
+          xcodebuild -project Songzhongji.xcodeproj \
+            -scheme Songzhongji \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+          ls -R build/Build/Products/Release-iphoneos/ | head -60
+      - name: Pack unsigned IPA with entitlements (ldid fake-sign)
+        script: |
+          set -e
+          cd "$(cat /tmp/szj_root.txt)"
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          echo "APP=$APP"
+          test -n "$APP"
+          test -d "$APP/PlugIns/PacketTunnel.appex"
+          plutil -lint "$APP/Info.plist" "$APP/PlugIns/PacketTunnel.appex/Info.plist"
+          rm -rf Payload songzhongji-unsigned-v0.1.ipa
+          mkdir Payload
+          cp -r "$APP" Payload/
+          chmod -R u+rwX Payload || true
+          APP_BIN=$(ls Payload/*.app/Songzhongji)
+          EXT_BIN=$(ls Payload/*.app/PlugIns/PacketTunnel.appex/PacketTunnel)
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid || echo "ldid install failed, continue unsigned"
+          fi
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -SApp.entitlements "$APP_BIN"
+            ldid -SPacketTunnel.entitlements "$EXT_BIN"
+            echo "--- app entitlements ---"
+            ldid -e "$APP_BIN" || true
+            echo "--- appex entitlements ---"
+            ldid -e "$EXT_BIN" || true
+          else
+            echo "WARNING: ldid unavailable, packing unsigned (TrollStore may still install, entitlements NOT embedded)"
+          fi
+          zip -r songzhongji-unsigned-v0.1.ipa Payload
+          ls -lh songzhongji-unsigned-v0.1.ipa
+          unzip -l songzhongji-unsigned-v0.1.ipa | head -40
+    artifacts:
+      - "**/songzhongji-unsigned-v0.1.ipa"
